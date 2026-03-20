@@ -13,7 +13,7 @@ import tempfile
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -150,6 +150,8 @@ def _segment_via_roboflow(
 
     norm = _normalize_model_size(model_size)
     is_sam3 = norm == SAM3_NAME
+    image_np = decode_base64_image(image_base64)
+    image_h, image_w = int(image_np.shape[0]), int(image_np.shape[1])
 
     # Try inference-sdk first (official client)
     try:
@@ -163,12 +165,32 @@ def _segment_via_roboflow(
             f.write(base64.b64decode(image_base64))
             image_path = f.name
         try:
+            prompts = []
+            if point_coords and point_labels:
+                point_entries = []
+                for (x, y), lbl in zip(point_coords, point_labels):
+                    point_entries.append(
+                        {"x": float(x), "y": float(y), "positive": bool(lbl == 1)}
+                    )
+                prompts.append({"points": point_entries})
+            if box:
+                prompts.append(
+                    {
+                        "box": {
+                            "x": float(box[0]),
+                            "y": float(box[1]),
+                            "width": float(box[2] - box[0]),
+                            "height": float(box[3] - box[1]),
+                        }
+                    }
+                )
+
             if is_sam3:
                 if text_prompt:
                     # SAM3 text (concept) segmentation – method name may vary by SDK version
                     if hasattr(client, "sam3_concept_segment"):
                         resp = client.sam3_concept_segment(
-                            image=image_path,
+                            inference_input=image_path,
                             prompts=[{"type": "text", "text": text_prompt}],
                             output_prob_thresh=confidence_threshold or 0.45,
                         )
@@ -178,22 +200,13 @@ def _segment_via_roboflow(
                             confidence_threshold=confidence_threshold,
                         )
                 else:
-                    prompts = []
-                    if point_coords and point_labels:
-                        for (x, y), lbl in zip(point_coords, point_labels):
-                            prompts.append({
-                                "type": "point", "x": float(x), "y": float(y),
-                                "positive": bool(lbl == 1),
-                            })
-                    if box:
-                        prompts.append({
-                            "type": "box",
-                            "x_min": box[0], "y_min": box[1], "x_max": box[2], "y_max": box[3],
-                        })
                     if not prompts:
                         raise ValueError("SAM3 interactive requires points or box")
-                    if hasattr(client, "sam3_segment_image"):
-                        resp = client.sam3_segment_image(image=image_path, prompts=prompts)
+                    if hasattr(client, "sam3_visual_segment"):
+                        resp = client.sam3_visual_segment(
+                            inference_input=image_path,
+                            prompts=prompts,
+                        )
                     else:
                         return _segment_sam3_via_http(
                             image_base64, point_coords=point_coords,
@@ -203,10 +216,8 @@ def _segment_via_roboflow(
                 sam2_version = SAM2_VERSION_MAP.get(norm, "hiera_large")
                 if hasattr(client, "sam2_segment_image"):
                     resp = client.sam2_segment_image(
-                        image=image_path,
-                        point_coords=point_coords,
-                        point_labels=point_labels,
-                        box=box,
+                        inference_input=image_path,
+                        prompts=prompts or None,
                         sam2_version_id=sam2_version,
                     )
                 else:
@@ -217,6 +228,8 @@ def _segment_via_roboflow(
                         point_labels=point_labels,
                         box=box,
                     )
+            if isinstance(resp, dict) and "image" not in resp:
+                resp["image"] = {"height": image_h, "width": image_w}
             return _normalize_roboflow_response(resp, "sam3" if is_sam3 else "sam2")
         finally:
             try:
@@ -328,6 +341,18 @@ def _normalize_roboflow_response(resp: Any, model_family: str) -> Dict[str, Any]
     def ensure_b64(m: Any) -> str:
         if isinstance(m, str):
             return m
+        # Polygon masks from Roboflow SAM endpoints
+        if isinstance(m, list) and m and isinstance(m[0], list) and m[0]:
+            first_point = m[0][0] if isinstance(m[0][0], list) else None
+            if first_point and len(first_point) == 2 and mask_shape != [0, 0]:
+                h, w = mask_shape
+                poly_mask = Image.new("L", (w, h), 0)
+                draw = ImageDraw.Draw(poly_mask)
+                for poly in m:
+                    if not poly:
+                        continue
+                    draw.polygon([(float(x), float(y)) for x, y in poly], outline=1, fill=1)
+                return encode_mask_to_base64(np.array(poly_mask, dtype=np.uint8))
         arr = np.array(m)
         if arr.ndim == 3:
             arr = arr.squeeze()
@@ -355,10 +380,20 @@ def _normalize_roboflow_response(resp: Any, model_family: str) -> Dict[str, Any]
     # Response as dict (HTTP or SDK serialized)
     elif isinstance(resp, dict):
         preds = resp.get("predictions", resp.get("masks", resp.get("mask", [])))
+        # If masks are polygons, we need target size before encoding.
+        if mask_shape == [0, 0]:
+            image_meta = resp.get("image")
+            if isinstance(image_meta, dict):
+                ih = image_meta.get("height")
+                iw = image_meta.get("width")
+                if isinstance(ih, int) and isinstance(iw, int) and ih > 0 and iw > 0:
+                    mask_shape = [ih, iw]
         if isinstance(preds, list):
             for p in preds:
                 if isinstance(p, dict):
                     m = p.get("mask", p.get("segmentation"))
+                    if m is None and "masks" in p:
+                        m = p.get("masks")
                     if m is not None:
                         masks_b64.append(ensure_b64(m))
                     scores.append(float(p.get("score", p.get("confidence", 1.0))))

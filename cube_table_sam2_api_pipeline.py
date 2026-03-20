@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from __future__ import annotations
 """
 Cube + table segmentation from ROS bags using a SAM2 REST API server.
 
@@ -94,14 +95,40 @@ TABLE_CALIBRATION_TEXT_PROMPTS = (
 )
 TABLE_CALIBRATION_TEXT_CONFIDENCE_THRESHOLD = 0.15
 
+def _read_local_env_value(key: str) -> Optional[str]:
+    """Best-effort .env lookup for offline runs outside Docker."""
+    env_path = Path(__file__).resolve().parent / "sam2-docker" / ".env"
+    if not env_path.exists():
+        return None
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                value = v.strip().strip('"').strip("'")
+                return value or None
+    except Exception:
+        return None
+    return None
+
 class SAM2Client:
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
         self._openapi_cache: Optional[Dict] = None
         self._server_info_cache: Optional[Dict[str, object]] = None
         self._auto_segment_caps_cache: Optional[Dict[str, object]] = None
-        self.roboflow_api_key = os.environ.get("ROBOFLOW_API_KEY", "").strip() or None
-        self.roboflow_api_url = os.environ.get("ROBOFLOW_API_URL", "https://serverless.roboflow.com").rstrip("/")
+        self.roboflow_api_key = (
+            os.environ.get("ROBOFLOW_API_KEY", "").strip()
+            or _read_local_env_value("ROBOFLOW_API_KEY")
+            or None
+        )
+        self.roboflow_api_url = (
+            os.environ.get("ROBOFLOW_API_URL", "").strip()
+            or _read_local_env_value("ROBOFLOW_API_URL")
+            or "https://serverless.roboflow.com"
+        ).rstrip("/")
         self.roboflow_sam3_model_id = os.environ.get("ROBOFLOW_SAM3_MODEL_ID", "sam3/sam3_final").strip() or "sam3/sam3_final"
 
     def sam3_provider_name(self) -> str:
@@ -1830,7 +1857,7 @@ def _build_detector_context(
     image_rgb: np.ndarray,
     calib: "TableCalib",
     depth_roi: Optional[np.ndarray] = None,
-    use_depth_gating: bool = True,
+    use_depth_gating: bool = False,
     debug_prefix: Optional[Path] = None,
 ) -> Optional[Dict[str, object]]:
     H, W = image_rgb.shape[:2]
@@ -2161,15 +2188,19 @@ def _table_calibration_candidates_from_text_prompts(
 ) -> List[Dict]:
     anns: List[Dict] = []
     for prompt in TABLE_CALIBRATION_TEXT_PROMPTS:
-        masks, scores, boxes_xyxy = client.text_prompt_segment_image(
-            image_rgb=image_rgb,
-            text_prompt=prompt,
-            confidence_threshold=confidence_threshold,
-            boxes=None,
-            timeout_s=600,
-            model_size="sam3",
-            request_label=f"Table calibration text-prompt request ({prompt})",
-        )
+        try:
+            masks, scores, boxes_xyxy = client.text_prompt_segment_image(
+                image_rgb=image_rgb,
+                text_prompt=prompt,
+                confidence_threshold=confidence_threshold,
+                boxes=None,
+                timeout_s=600,
+                model_size="sam3",
+                request_label=f"Table calibration text-prompt request ({prompt})",
+            )
+        except RuntimeError as exc:
+            print(f"[WARN] Table calibration prompt {prompt!r} failed: {exc}", file=sys.stderr)
+            continue
         for idx, mask in enumerate(masks):
             mask_bool = mask.astype(bool)
             if not np.any(mask_bool):
@@ -2218,7 +2249,20 @@ def compute_table_calibration(
     if not anns:
         if use_auto_masks:
             raise RuntimeError("SAM2 /segment/auto returned 0 masks. Check SAM2 server logs, model checkpoints, and URL.")
-        raise RuntimeError("Table calibration text-prompt segmentation returned 0 masks. Check /segment/file support, prompt handling, or Roboflow credentials.")
+        # Roboflow text prompts can occasionally return zero table masks on hard frames.
+        # Fall back to full-frame keep region so downstream SAM3 can still run.
+        print(
+            "[WARN] Table calibration text-prompt returned 0 masks; falling back to full-frame keep mask.",
+            file=sys.stderr,
+        )
+        full = np.ones((H, W), dtype=np.uint8) * 255
+        return TableCalib(
+            table_surface=full.copy(),
+            table_footprint=full.copy(),
+            keep_mask=full.copy(),
+            keep_bbox=(0, 0, int(W), int(H)),
+            image_hw=(int(H), int(W)),
+        )
 
     # LAB luminance for "darkest" heuristic
     lab = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)
@@ -2429,7 +2473,7 @@ def detect_cubes_in_frame(
     # proposal filtering
     min_rel_area: float = 0.00005,
     max_rel_area: float = 0.05,   # tightened from 0.18
-    min_overlap: float = 0.55,
+    min_overlap: float = 0.45,
     # watershed / splitting
     ws_fg_fraction: float = 0.38,
     min_instance_area: int = 60,
@@ -2539,14 +2583,18 @@ def detect_cubes_in_frame_sam3(
     refine_model_size: str,
     min_rel_area: float = 0.00005,
     max_rel_area: float = 0.05,
-    min_overlap: float = 0.55,
+    min_overlap: float = 0.45,
     ws_fg_fraction: float = 0.38,
     min_instance_area: int = 60,
     box_pad: int = 8,
     n_neg: int = 8,
     refine_mode: str = "off",
     depth_roi: Optional[np.ndarray] = None,
-    use_depth_gating: bool = True,
+    use_depth_gating: bool = False,
+    min_table_contact_overlap: float = 0.08,
+    sam3_query_box_pad_px: int = 0,
+    sam3_query_grid_size: int = 1,
+    enforce_table_constraints: bool = True,
     debug_prefix: Optional[Path] = None,
     save_per_cube_images: bool = False,
     return_debug_info: bool = False,
@@ -2575,12 +2623,13 @@ def detect_cubes_in_frame_sam3(
     height_m = ctx["height_m"]
     valid_depth = ctx["valid_depth"]
     table_footprint_bool = (calib.table_footprint > 0)
+    query_boxes: List[Tuple[int, int, int, int]] = [(int(x0), int(y0), int(x1), int(y1))]
 
     masks, scores, boxes_xyxy, api_debug = client.sam3_text_segment_image(
         image_rgb=image_rgb,
         text_prompt=text_prompt,
         confidence_threshold=confidence_threshold,
-        boxes=[(x0, y0, x1, y1)],
+        boxes=query_boxes,
         timeout_s=600,
         return_debug=True,
     )
@@ -2591,7 +2640,7 @@ def detect_cubes_in_frame_sam3(
         "query_mode": "roi",
         "provider": client.sam3_provider_name(),
         "api_method": str((api_debug or {}).get("api_method") or "sam3_text_prompt"),
-        "query_boxes": [[int(x0), int(y0), int(x1), int(y1)]],
+        "query_boxes": [[int(bx0), int(by0), int(bx1), int(by1)] for (bx0, by0, bx1, by1) in query_boxes],
         "raw_prediction_count": int((api_debug or {}).get("raw_prediction_count", len(masks))),
         "returned_mask_count": int(len(masks)),
         "artifacts": [],
@@ -2607,7 +2656,11 @@ def detect_cubes_in_frame_sam3(
                 "prompt": text_prompt,
                 "confidence_threshold": float(confidence_threshold),
                 "query_mode": "roi",
-                "query_boxes": [[int(x0), int(y0), int(x1), int(y1)]],
+                "query_boxes": [[int(bx0), int(by0), int(bx1), int(by1)] for (bx0, by0, bx1, by1) in query_boxes],
+                "pipeline_debug": {
+                    "depth_gating_enabled": bool(use_depth_gating),
+                    "geometry_region_clipping_enabled": False,
+                },
                 "api_debug": api_debug,
             },
         )
@@ -2702,11 +2755,24 @@ def detect_cubes_in_frame_sam3(
             debug_item["reject_reason"] = "instance_area"
             prediction_debug.append(debug_item)
             continue
+        touches_border = bool(
+            m[0, :].any()
+            or m[-1, :].any()
+            or m[:, 0].any()
+            or m[:, -1].any()
+        )
+        if touches_border and sh["area"] < 220.0:
+            debug_item["accepted"] = False
+            debug_item["reject_reason"] = "border_artifact"
+            prediction_debug.append(debug_item)
+            continue
 
         duplicate = False
         mfull = np.zeros((H, W), dtype=bool)
         mfull[y0:y1, x0:x1] = m
         mfull = mfull & table_footprint_bool
+        table_contact = float(np.logical_and(mfull, table_footprint_bool).sum()) / float(max(1, mfull.sum()))
+        debug_item["table_contact_overlap"] = float(table_contact)
         for _prev_score, prev in accepted:
             inter = int(np.logical_and(mfull, prev).sum())
             if inter <= 0:
@@ -2718,6 +2784,11 @@ def detect_cubes_in_frame_sam3(
         if duplicate:
             debug_item["accepted"] = False
             debug_item["reject_reason"] = "duplicate"
+            prediction_debug.append(debug_item)
+            continue
+        if table_contact < float(min_table_contact_overlap):
+            debug_item["accepted"] = False
+            debug_item["reject_reason"] = "table_contact"
             prediction_debug.append(debug_item)
             continue
 
@@ -2746,6 +2817,7 @@ def detect_cubes_in_frame_sam3(
 
     sam3_debug["accepted_proposal_count"] = int(len(accepted))
     sam3_debug["final_instance_count"] = int(len(final_masks))
+    sam3_debug["split_added_instances"] = int(max(0, len(final_masks) - len(accepted)))
     sam3_debug["postprocess_mode"] = "raw_instance_preserving"
     sam3_debug["rejection_counts"] = rejection_counts
     sam3_debug["prediction_preview"] = make_json_preview(prediction_debug)
@@ -2758,7 +2830,12 @@ def detect_cubes_in_frame_sam3(
                 "prompt": text_prompt,
                 "confidence_threshold": float(confidence_threshold),
                 "query_mode": "roi",
-                "query_boxes": [[int(x0), int(y0), int(x1), int(y1)]],
+                "query_boxes": [[int(bx0), int(by0), int(bx1), int(by1)] for (bx0, by0, bx1, by1) in query_boxes],
+                "pipeline_debug": {
+                    "depth_gating_enabled": bool(use_depth_gating),
+                    "geometry_region_clipping_enabled": False,
+                    "enforce_table_constraints": bool(enforce_table_constraints),
+                },
                 "api_debug": api_debug,
                 "prediction_debug": prediction_debug,
                 "accepted_proposal_count": int(len(accepted)),
@@ -2923,14 +3000,14 @@ def run_detectors_for_frame(
     save_per_cube_images: bool,
     min_rel_area: float = 0.00005,
     max_rel_area: float = 0.05,
-    min_overlap: float = 0.55,
+    min_overlap: float = 0.45,
     ws_fg_fraction: float = 0.38,
     min_instance_area: int = 60,
     box_pad: int = 8,
     n_neg: int = 8,
     refine_mode: str = "off",
     depth_roi: Optional[np.ndarray] = None,
-    sam3_use_depth_gating: bool = True,
+    sam3_use_depth_gating: bool = False,
     log_fn=None,
 ) -> Tuple[str, Dict[str, Dict[str, object]]]:
     detector_names = detector_names_from_mode(detector_mode)
@@ -3081,7 +3158,7 @@ def process_frames(
     detector_mode: str = "sam2",
     sam3_text_prompt: str = "cube",
     sam3_confidence_threshold: float = 0.55,
-    sam3_use_depth_gating: bool = True,
+    sam3_use_depth_gating: bool = False,
     sam3_debug_prompts: Optional[List[str]] = None,
     sam3_debug_modes: object = None,
     force_recalib: bool = False,
@@ -3094,7 +3171,7 @@ def process_frames(
     # cube tuning
     min_rel_area: float = 0.00005,
     max_rel_area: float = 0.05,
-    min_overlap: float = 0.55,
+    min_overlap: float = 0.45,
     ws_fg_fraction: float = 0.38,
     min_instance_area: int = 60,
     box_pad: int = 8,
@@ -3413,7 +3490,7 @@ class SAM2PipelineROSNode:
         # ---- Cube detection tuning ----
         self.min_rel_area = float(rospy.get_param("~min_rel_area", 0.00005))
         self.max_rel_area = float(rospy.get_param("~max_rel_area", 0.05))
-        self.min_overlap = float(rospy.get_param("~min_overlap", 0.55))
+        self.min_overlap = float(rospy.get_param("~min_overlap", 0.45))
         self.ws_fg_fraction = float(rospy.get_param("~ws_fg_fraction", 0.38))
         self.min_instance_area = int(rospy.get_param("~min_instance_area", 60))
         self.box_pad = int(rospy.get_param("~box_pad", 8))
@@ -3933,7 +4010,7 @@ def main():
     # cube tuning
     ap.add_argument("--min-rel-area", default=0.00005, type=float)
     ap.add_argument("--max-rel-area", default=0.05, type=float)
-    ap.add_argument("--min-overlap", default=0.55, type=float)
+    ap.add_argument("--min-overlap", default=0.45, type=float)
     ap.add_argument("--ws-fg-fraction", default=0.38, type=float)
     ap.add_argument("--min-instance-area", default=60, type=int)
     ap.add_argument("--box-pad", default=8, type=int)
