@@ -1,0 +1,8 @@
+# Don't upload downloaded test images or generated outputs
+shared_data/*.jpg
+shared_data/*.png
+# Keep the folder (optional: add shared_data/.gitkeep if you want empty dir)
+__pycache__/
+*.pyc
+.env
+.DS_Store

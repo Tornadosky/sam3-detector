@@ -1,0 +1,39 @@
+# Docker Compose for a quality-first SAM2 + SAM3 perception server.
+
+services:
+  sam2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sam2-server
+    ports:
+      - "8000:8000"
+    # Uncomment when nvidia-container-toolkit is available:
+    # gpus: all
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      SAM_PRELOAD_MODELS: ${SAM_PRELOAD_MODELS:-large}
+      SAM3_CONFIDENCE_THRESHOLD: ${SAM3_CONFIDENCE_THRESHOLD:-0.45}
+      SAM2_AUTO_POINTS_PER_SIDE: ${SAM2_AUTO_POINTS_PER_SIDE:-64}
+      SAM2_AUTO_POINTS_PER_BATCH: ${SAM2_AUTO_POINTS_PER_BATCH:-64}
+      SAM2_AUTO_PRED_IOU_THRESH: ${SAM2_AUTO_PRED_IOU_THRESH:-0.72}
+      SAM2_AUTO_STABILITY_SCORE_THRESH: ${SAM2_AUTO_STABILITY_SCORE_THRESH:-0.88}
+      SAM2_AUTO_CROP_N_LAYERS: ${SAM2_AUTO_CROP_N_LAYERS:-1}
+      SAM2_AUTO_CROP_POINTS_DOWNSCALE: ${SAM2_AUTO_CROP_POINTS_DOWNSCALE:-2}
+      SAM2_AUTO_BOX_NMS_THRESH: ${SAM2_AUTO_BOX_NMS_THRESH:-0.65}
+      SAM2_AUTO_CROP_NMS_THRESH: ${SAM2_AUTO_CROP_NMS_THRESH:-0.65}
+      SAM2_AUTO_MIN_MASK_REGION_AREA: ${SAM2_AUTO_MIN_MASK_REGION_AREA:-40}
+      SAM2_AUTO_USE_M2M: ${SAM2_AUTO_USE_M2M:-true}
+      SAM2_AUTO_MULTIMASK_OUTPUT: ${SAM2_AUTO_MULTIMASK_OUTPUT:-true}
+    networks:
+      - robot-network
+    volumes:
+      - ./shared_data:/app/shared_data
+      - ./model_cache/huggingface:/root/.cache/huggingface
+      - ./model_cache/torch:/root/.cache/torch
+    restart: unless-stopped
+
+networks:
+  robot-network:
+    name: robot-network
+    driver: bridge

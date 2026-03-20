@@ -1,0 +1,23 @@
+# Lightweight SAM2/SAM3 proxy: no models, no GPU, no PyTorch.
+# Forwards all inference to Roboflow API. Same REST API as full server.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Minimal runtime deps only (no build-essential, no CUDA)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements-roboflow.txt /app/requirements-roboflow.txt
+RUN pip install --no-cache-dir -r requirements-roboflow.txt
+
+COPY sam2_server_roboflow.py /app/sam2_server_roboflow.py
+
+EXPOSE 8000
+
+# Fast startup: no model loading
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+CMD ["uvicorn", "sam2_server_roboflow:app", "--host", "0.0.0.0", "--port", "8000"]

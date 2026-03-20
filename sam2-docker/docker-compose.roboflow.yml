@@ -1,0 +1,33 @@
+# Lightweight SAM2/SAM3: no local models, all inference via Roboflow API.
+# Use this instead of docker-compose.yml when you only need the same API surface
+# and want minimal memory/CPU (no 10GB+ model loading).
+#
+# Usage:
+#   export ROBOFLOW_API_KEY=your_key
+#   docker compose -f docker-compose.roboflow.yml up -d
+#
+# Same endpoints as full server: /health, /segment, /segment/file.
+# /segment/auto returns 501 (use full image for auto masks).
+
+services:
+  sam2:
+    build:
+      context: .
+      dockerfile: Dockerfile.roboflow
+    image: sam2-roboflow-proxy
+    container_name: sam2-server
+    ports:
+      - "8000:8000"
+    environment:
+      ROBOFLOW_API_KEY: ${ROBOFLOW_API_KEY}
+      ROBOFLOW_API_URL: ${ROBOFLOW_API_URL:-https://serverless.roboflow.com}
+    networks:
+      - robot-network
+    volumes:
+      - ./shared_data:/app/shared_data
+    restart: unless-stopped
+
+networks:
+  robot-network:
+    name: robot-network
+    driver: bridge
